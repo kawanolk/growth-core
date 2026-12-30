@@ -2,7 +2,7 @@
 
 Growth Core は、AI が作業中に得た経験を次の依頼に生かすための Rust ライブラリです。改善案と現行手順を同じ条件で比べ、別の確認事例でも品質を維持できた手順を採用します。採用理由や失敗例は SQLite に残り、別のセッションから参照できます。
 
-**v0.2.0**　·　JSON API 1　·　DB 2　·　Rust / CLI / MCP stdio
+**v0.2.0**　·　JSON API 1　·　DB 2　·　Rust / CLI / MCP stdio　·　[Apache-2.0](LICENSE)
 
 ## 何が変わり、何を守るか
 
@@ -58,3 +58,7 @@ cargo run --quiet --locked -- restore demo.db tests/data/profile.json 2 "unseen 
 - [開発・公開ルール](AGENTS.md)
 
 個別製品の設定や専用アダプタ、接続仕様書は接続先で管理します。ここには共通機能と架空データによるテストだけを置きます。
+
+## ライセンス
+
+Growth Core は [Apache License 2.0](LICENSE) のもとで公開しています。ライセンスの条件に従って、商用利用、改変、再配布ができます。再配布時の要件は [LICENSE](LICENSE) の第4条をご確認ください。
