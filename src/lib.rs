@@ -1,5 +1,6 @@
 //! Local, scoped and evidence-gated skill evolution.
 //! The host owns filesystem access, the adapter and policy. Expose only [Core::run] to a model.
+mod legacy;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 mod model;
@@ -12,7 +13,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde_json::{Value, from_str, json, to_string};
 use std::{path::Path, time::Duration};
 
-pub const API_VERSION: u8 = 1;
+pub const API_VERSION: u8 = 2;
+pub const DB_VERSION: i64 = 3;
 pub fn schema() -> Value {
     let mut schema = serde_json::to_value(schemars::schema_for!(Input)).expect("static schema");
     schema["properties"]["api"]["const"] = json!(API_VERSION);
@@ -41,17 +43,19 @@ struct Head {
     generation: i64,
     version: i64,
     revision: i64,
-    steps: Steps,
+    judgement: Judgement,
     policy: Policy,
 }
 
 fn head(db: &Connection) -> Result<Head> {
-    let (generation, version, steps): (i64, i64, String) = db.query_row(
-        "SELECT generation,version,steps FROM switches JOIN versions USING(version)
-        ORDER BY generation DESC LIMIT 1",
+    let (generation, version, judgement): (i64, i64, String) = db.query_row(
+        "SELECT generation,version,judgement FROM switches s JOIN versions v USING(version)
+         WHERE generation=(SELECT MAX(generation) FROM switches) AND v.state='active'
+         AND s.revision=v.revision",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    workflow::verify_selected(db, version)?;
     let (revision, policy): (i64, String) = db.query_row(
         "SELECT revision,policy FROM goals ORDER BY revision DESC LIMIT 1",
         [],
@@ -61,7 +65,7 @@ fn head(db: &Connection) -> Result<Head> {
         generation,
         version,
         revision,
-        steps: from_str(&steps)?,
+        judgement: from_str(&judgement)?,
         policy: from_str(&policy)?,
     })
 }
@@ -101,7 +105,10 @@ fn connect(path: &Path) -> Result<Connection> {
 }
 fn verify(db: &Connection, scope: &Scope) -> Result<Vec<String>> {
     let format: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(matches!(format, 1 | 2), "unsupported database");
+    ensure!(
+        format == DB_VERSION,
+        "expected a DB 3 database; never activate legacy trials"
+    );
     let (bound, stored, principles): (String, String, String) = db.query_row(
         "SELECT scope,roots,principles FROM identity WHERE id=1",
         [],
@@ -147,7 +154,7 @@ impl Core {
             ],
         )?;
         insert_goal(&tx, &setup.policy, "initial")?;
-        tx.execute("INSERT INTO versions(base_generation,revision,hypothesis,steps,state) VALUES(0,1,'initial',?,'active')",[to_string(&setup.initial)?])?;
+        tx.execute("INSERT INTO versions(base_generation,revision,hypothesis,judgement,state) VALUES(0,1,'initial',?,'active')",[to_string(&setup.initial)?])?;
         tx.execute(
             "INSERT INTO switches(version,revision,reason) VALUES(1,1,'initial')",
             [],
@@ -169,19 +176,14 @@ impl Core {
     pub fn open_bound(path: &Path, scope: &Scope, binding: &[u8]) -> Result<Self> {
         let db = connect(path)?;
         verify(&db, scope)?;
-        let format: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if format == 2 {
-            ensure!(
-                db.query_row(
-                    "SELECT binding=? FROM identity WHERE id=1",
-                    [binding],
-                    |r| r.get::<_, bool>(0)
-                )?,
-                "host binding mismatch"
-            );
-        } else {
-            ensure!(binding.is_empty(), "legacy database has no binding");
-        }
+        ensure!(
+            db.query_row(
+                "SELECT binding=? FROM identity WHERE id=1",
+                [binding],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "host binding mismatch"
+        );
         Ok(Self {
             db,
             scope: scope.clone(),
@@ -203,7 +205,7 @@ impl Core {
             scope: self.scope.clone(),
             policy: policy.clone(),
             principles: verify(&tx, &self.scope)?,
-            initial: h.steps,
+            initial: h.judgement,
         })?;
         let rev = insert_goal(&tx, policy, reason)?;
         tx.commit()?;
@@ -211,14 +213,9 @@ impl Core {
     }
     /// Host-only full measurements, including private verification examples.
     pub fn report(&self, version: i64) -> Result<Option<engine::Report>> {
-        let s: Option<String> = self.db.query_row(
-            "SELECT report FROM versions WHERE version=?",
-            [version],
-            |r| r.get(0),
-        )?;
-        Ok(s.map(|s| from_str(&s)).transpose()?)
+        workflow::load_report(&self.db, version)
     }
-    pub fn run(&mut self, adapter: &dyn Adapter, input: Input) -> Result<Value> {
+    pub fn run(&mut self, adapter: &Adapter<'_>, input: Input) -> Result<Value> {
         ensure!(input.api == API_VERSION, "unsupported api");
         verify(&self.db, &self.scope)?;
         match input.request {
@@ -308,7 +305,7 @@ impl Core {
         let created: i64 = tx.query_row("SELECT created FROM identity", [], |r| r.get(0))?;
         let result = json!({"api":API_VERSION,"scope":self.scope,"roots":roots(),"applied_at":created,
             "principles":verify(&tx,&self.scope)?,"revision":h.revision,"policy":policy,
-            "generation":h.generation,"version":h.version,"steps":h.steps,
+            "generation":h.generation,"version":h.version,"judgement":h.judgement,
             "basis":summary(&tx,h.version)?,"observations":observations,
             "reserved":{"trials":attempts,"tokens":tokens,"micro_usd":cost}});
         tx.commit()?;
@@ -318,11 +315,12 @@ impl Core {
         let tx = self.db.transaction()?;
         let old = summary(&tx, from)?;
         let new = summary(&tx, to)?;
-        let a = old["steps"].as_array().unwrap();
-        let b = new["steps"].as_array().unwrap();
-        let changes: Vec<_> = (0..a.len().max(b.len()))
-            .filter(|&i| a.get(i) != b.get(i))
-            .map(|i| json!({"index":i,"from":a.get(i),"to":b.get(i)}))
+        let a = &old["judgement"];
+        let b = &new["judgement"];
+        let changes: Vec<_> = ["principle", "goal", "research"]
+            .into_iter()
+            .filter(|&field| a[field] != b[field])
+            .map(|field| json!({"field":field,"from":a[field],"to":b[field]}))
             .collect();
         Ok(json!({"from":old,"to":new,"changes":changes}))
     }
@@ -355,11 +353,15 @@ fn bind(db: &Connection, task: &str) -> Result<Value> {
             json!({"task":task,"generation":h.generation,"revision":h.revision}),
         )?;
     }
-    let (generation,revision,version,steps):(i64,i64,i64,String)=db.query_row(
-        "SELECT t.generation,t.revision,s.version,v.steps FROM tasks t JOIN switches s USING(generation)
-        JOIN versions v USING(version) WHERE task=?",[task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (generation,revision,version,judgement):(i64,i64,i64,String)=db.query_row(
+        "SELECT t.generation,t.revision,s.version,v.judgement FROM tasks t JOIN switches s USING(generation)
+        JOIN versions v USING(version) WHERE task=? AND v.state IN ('active','retired')
+        AND s.revision=v.revision",[task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    if version != h.version {
+        workflow::verify_selected(db, version)?;
+    }
     Ok(
-        json!({"task":task,"generation":generation,"revision":revision,"version":version,"steps":from_str::<Steps>(&steps)?}),
+        json!({"task":task,"generation":generation,"revision":revision,"version":version,"judgement":from_str::<Judgement>(&judgement)?}),
     )
 }
 
@@ -387,17 +389,19 @@ fn search(db: &Connection, query: Option<&str>, limit: u8) -> Result<Vec<Observa
 
 fn summary(db: &Connection, version: i64) -> Result<Value> {
     let mut q = db.prepare(
-        "SELECT parent,revision,event,hypothesis,steps,state,report FROM versions WHERE version=?",
+        "SELECT parent,revision,event,hypothesis,judgement,state FROM versions WHERE version=?",
     )?;
     let mut rows = q.query([version])?;
     let row = rows.next()?.context("unknown version")?;
     let mut out = json!({"version":version,"parent":row.get::<_,Option<i64>>(0)?,"revision":row.get::<_,i64>(1)?,"event":row.get::<_,Option<String>>(2)?,
-        "hypothesis":row.get::<_,String>(3)?,"steps":from_str::<Steps>(&row.get::<_,String>(4)?)?,"state":row.get::<_,String>(5)?});
-    if let Some(s) = row.get::<_, Option<String>>(6)? {
-        let r: engine::Report = from_str(&s)?;
+        "hypothesis":row.get::<_,String>(3)?,"judgement":from_str::<Judgement>(&row.get::<_,String>(4)?)?,"state":row.get::<_,String>(5)?});
+    if let Some(r) = workflow::load_report(db, version)? {
         out["decision"] = json!(r.decision);
         out["reason"] = json!(r.reason);
-        out["training"] = json!(r.training);
+        // No ballots, role mapping, verification case, or evidence keys in model-facing data.
+        if let Some(training) = r.training {
+            out["training"] = json!({"gain":training.gain});
+        }
     }
     Ok(out)
 }

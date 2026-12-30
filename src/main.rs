@@ -1,6 +1,6 @@
 mod profile;
 use growth_core::wire::{INVALID_INPUT, MAX_INPUT, payload, write_json};
-use growth_core::{Core, Input, schema};
+use growth_core::{Adapter, Core, Input, schema};
 use profile::Profile;
 use serde_json::json;
 use std::env;
@@ -28,16 +28,18 @@ fn execute() -> Result<(), &'static str> {
         [cmd] if cmd == "schema" => schema(),
         [cmd] if cmd == "profile-schema" => json!(schemars::schema_for!(Profile)),
         [cmd, db, path, rest @ ..] => {
-            let adapter = Profile::load(Path::new(path)).map_err(|_| "Invalid host profile.")?;
-            let binding = serde_json::to_vec(&adapter).map_err(|_| RUN_ERROR)?;
+            let profile = Profile::load(Path::new(path)).map_err(|_| "Invalid host profile.")?;
+            let binding = serde_json::to_vec(&profile).map_err(|_| RUN_ERROR)?;
             let path = Path::new(db);
             if cmd == "init" && rest.is_empty() {
-                Core::create_bound(path, &adapter.setup, &binding)
+                Core::create_bound(path, &profile.setup, &binding)
                     .map_err(|_| "Could not initialize database.")?;
-                json!({"initialized":true,"scope":adapter.setup.scope})
+                json!({"initialized":true,"scope":profile.setup.scope})
             } else {
-                let mut core = Core::open_bound(path, &adapter.setup.scope, &binding)
+                let mut core = Core::open_bound(path, &profile.setup.scope, &binding)
                     .map_err(|_| "Could not open database with this host profile.")?;
+                let (planner, runner, judge) = profile.components();
+                let adapter = Adapter::new(&planner, &runner, &judge);
                 match rest {
                     [generation, reason] if cmd == "restore" => core
                         .rollback(

@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::io::{self, Write};
 pub const MAX_INPUT: usize = 1024 * 1024;
 pub const INVALID_INPUT: &str =
-    "Expected Input with api 1 and a valid request. See growth-core schema.";
+    "Expected Input with api 2 and a valid request. See growth-core schema.";
 
 pub fn payload(bytes: &[u8]) -> &[u8] {
     bytes

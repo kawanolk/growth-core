@@ -1,8 +1,92 @@
 use super::*;
+use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+// Bind a sealed comparison to exactly one revision, including the triggering event.
+// A report that happens to name the same judgements cannot authorize a different candidate.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Trial {
+    version: i64,
+    parent: i64,
+    generation: i64,
+    revision: i64,
+    event: String,
+    report: engine::Report,
+}
+
+fn finish_trial(db: &Connection, id: i64, report: engine::Report) -> Result<()> {
+    let (parent,generation,revision,event)=db.query_row(
+        "SELECT parent,base_generation,revision,event FROM versions WHERE version=? AND state='testing'",
+        [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let trial = Trial {
+        version: id,
+        parent,
+        generation,
+        revision,
+        event,
+        report,
+    };
+    ensure!(
+        db.execute(
+            "UPDATE versions SET state=?,report=? WHERE version=? AND state='testing'",
+            params![trial.report.decision, to_string(&trial)?, id]
+        )? == 1,
+        "comparison interrupted"
+    );
+    Ok(())
+}
+
+pub(super) fn load_report(db: &Connection, id: i64) -> Result<Option<engine::Report>> {
+    let mut statement = db.prepare(
+        "SELECT report,parent,base_generation,revision,event FROM versions WHERE version=?",
+    )?;
+    let mut rows = statement.query([id])?;
+    let row = rows.next()?.context("unknown version")?;
+    let Some(saved) = row.get::<_, Option<String>>(0)? else {
+        return Ok(None);
+    };
+    let trial: Trial = from_str(&saved)?;
+    ensure!(
+        trial.version == id
+            && trial.parent == row.get::<_, i64>(1)?
+            && trial.generation == row.get::<_, i64>(2)?
+            && trial.revision == row.get::<_, i64>(3)?
+            && trial.event == row.get::<_, String>(4)?,
+        "trial binding mismatch"
+    );
+    Ok(Some(trial.report))
+}
+
+/// Recheck both ballots for both cases under the frozen policy, inside the switch transaction.
+fn verify_win(db: &Connection, id: i64, policy: &Policy) -> Result<()> {
+    let report = load_report(db, id)?.context("blind trial missing")?;
+    let (old,new):(String,String)=db.query_row(
+        "SELECT b.judgement,c.judgement FROM versions c JOIN versions b ON c.parent=b.version WHERE c.version=?",
+        [id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    ensure!(
+        engine::verified_acceptance(policy, &from_str(&old)?, &from_str(&new)?, &report),
+        "blind trial did not establish a win"
+    );
+    Ok(())
+}
+
+// Re-opened work must still have a valid win under the policy it originally passed.
+// A later user decision can change the policy for new trials.
+pub(super) fn verify_selected(db: &Connection, id: i64) -> Result<()> {
+    if id == 1 {
+        return Ok(());
+    }
+    let policy: String = db.query_row(
+        "SELECT policy FROM goals JOIN versions USING(revision) WHERE version=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    verify_win(db, id, &from_str(&policy)?)
+}
+
 impl Research {
-    pub(crate) fn new(p: &Policy, principles: Vec<String>, rejected: Vec<Steps>) -> Self {
+    pub(crate) fn new(p: &Policy, principles: Vec<String>, rejected: Vec<Judgement>) -> Self {
         Self {
             roots: roots(),
             principles,
@@ -17,8 +101,8 @@ impl Research {
     }
 }
 
-fn rejected(db: &Connection, h: &Head) -> Result<Vec<Steps>> {
-    let mut q=db.prepare("SELECT steps FROM versions WHERE revision=? AND parent=? AND state IN ('reject','retired') ORDER BY version DESC LIMIT 8")?;
+fn rejected(db: &Connection, h: &Head) -> Result<Vec<Judgement>> {
+    let mut q=db.prepare("SELECT judgement FROM versions WHERE revision=? AND parent=? AND state IN ('reject','retired') ORDER BY version DESC LIMIT 8")?;
     let mut rows = q.query(params![h.revision, h.version])?;
     let mut result = vec![];
     while let Some(r) = rows.next()? {
@@ -28,8 +112,8 @@ fn rejected(db: &Connection, h: &Head) -> Result<Vec<Steps>> {
 }
 
 fn previous(db: &Connection, h: &Head, event: &str, p: &Proposal) -> Result<Option<i64>> {
-    Ok(db.query_row("SELECT version FROM versions WHERE base_generation=? AND revision=? AND event=? AND steps=?",
-        params![h.generation,h.revision,event,to_string(&p.steps)?],|r|r.get(0)).optional()?)
+    Ok(db.query_row("SELECT version FROM versions WHERE base_generation=? AND revision=? AND event=? AND judgement=?",
+        params![h.generation,h.revision,event,to_string(&p.judgement)?],|r|r.get(0)).optional()?)
 }
 
 fn eligible(db: &Connection, h: &Head, event: &str) -> Result<Observation> {
@@ -92,10 +176,10 @@ fn insert(
     automatic: bool,
     estimate: Estimate,
 ) -> Result<i64> {
-    engine::check_proposal(&h.policy, &h.steps, p)?;
-    db.execute("INSERT INTO versions(parent,base_generation,revision,event,hypothesis,steps,state,automatic,reservation)
+    engine::check_proposal(&h.policy, &h.judgement, p)?;
+    db.execute("INSERT INTO versions(parent,base_generation,revision,event,hypothesis,judgement,state,automatic,reservation)
         VALUES(?,?,?,?,?,?,'pending',?,?)",
-        params![h.version,h.generation,h.revision,event,p.hypothesis,to_string(&p.steps)?,automatic,to_string(&estimate)?])?;
+        params![h.version,h.generation,h.revision,event,p.hypothesis,to_string(&p.judgement)?,automatic,to_string(&estimate)?])?;
     let version = db.last_insert_rowid();
     audit(
         db,
@@ -136,7 +220,7 @@ fn stopped(db: &Connection, event: &str, reason: &str) -> Result<Value> {
 impl Core {
     pub(super) fn propose(
         &mut self,
-        adapter: &dyn Adapter,
+        adapter: &Adapter<'_>,
         event: &str,
         p: &Proposal,
     ) -> Result<Value> {
@@ -145,13 +229,16 @@ impl Core {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let h = head(&tx)?;
         eligible(&tx, &h, event)?;
-        ensure!(adapter.evaluator() == h.policy.evaluator, "wrong adapter");
-        let estimate = adapter.estimate();
-        engine::check_proposal(&h.policy, &h.steps, p)?;
+        ensure!(
+            adapter.judge.evaluator() == h.policy.evaluator,
+            "wrong adapter"
+        );
+        let estimate = adapter.estimate;
+        engine::check_proposal(&h.policy, &h.judgement, p)?;
         let existing = previous(&tx, &h, event, p)?;
         let result = if let Some(id) = existing {
             summary(&tx, id)?
-        } else if rejected(&tx, &h)?.contains(&p.steps) {
+        } else if rejected(&tx, &h)?.contains(&p.judgement) {
             stopped(&tx, event, "prior_counterexample")?
         } else if reserve(&tx, &h, estimate)? {
             let id = insert(&tx, &h, event, p, false, estimate)?;
@@ -164,7 +251,7 @@ impl Core {
     }
 
     /// Exactly one automated suggestion per event. Crashes spend the reservation and fail closed.
-    pub(super) fn evolve(&mut self, adapter: &dyn Adapter, event: &str) -> Result<Value> {
+    pub(super) fn evolve(&mut self, adapter: &Adapter<'_>, event: &str) -> Result<Value> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -204,8 +291,11 @@ impl Core {
             return Ok(out);
         }
         eligible(&tx, &h, event)?;
-        ensure!(adapter.evaluator() == h.policy.evaluator, "wrong adapter");
-        let estimate = adapter.estimate();
+        ensure!(
+            adapter.judge.evaluator() == h.policy.evaluator,
+            "wrong adapter"
+        );
+        let estimate = adapter.estimate;
         if !reserve(&tx, &h, estimate)? {
             let out = stopped(&tx, event, "budget")?;
             tx.commit()?;
@@ -225,7 +315,7 @@ impl Core {
         tx.commit()?;
 
         let start = Instant::now();
-        let suggestion = engine::suggest(adapter, &h.policy, &h.steps, &obs, &recent, &context);
+        let suggestion = engine::suggest(adapter, &h.policy, &h.judgement, &obs, &recent, &context);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -246,7 +336,9 @@ impl Core {
             match &suggestion {
                 Err(_) => Some("invalid_proposal"),
                 Ok(None) => Some("no_change"),
-                Ok(Some(p)) if context.rejected.contains(&p.steps) => Some("prior_counterexample"),
+                Ok(Some(p)) if context.rejected.contains(&p.judgement) => {
+                    Some("prior_counterexample")
+                }
                 _ => None,
             }
         };
@@ -273,7 +365,7 @@ impl Core {
         self.finish(adapter, id)
     }
 
-    fn finish(&mut self, adapter: &dyn Adapter, id: i64) -> Result<Value> {
+    fn finish(&mut self, adapter: &Adapter<'_>, id: i64) -> Result<Value> {
         let out = self.evaluate(adapter, id)?;
         if out["state"] == "accept" {
             self.activate(id)
@@ -282,13 +374,13 @@ impl Core {
         }
     }
 
-    pub(super) fn evaluate(&mut self, adapter: &dyn Adapter, id: i64) -> Result<Value> {
+    pub(super) fn evaluate(&mut self, adapter: &Adapter<'_>, id: i64) -> Result<Value> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let h = head(&tx)?;
-        let (state, steps): (String, String) = tx.query_row(
-            "SELECT state,steps FROM versions WHERE version=?",
+        let (state, judgement): (String, String) = tx.query_row(
+            "SELECT state,judgement FROM versions WHERE version=?",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -306,7 +398,7 @@ impl Core {
             |r| r.get(0),
         )?;
         ensure!(
-            from_str::<Estimate>(&reservation)? == adapter.estimate(),
+            from_str::<Estimate>(&reservation)? == adapter.estimate,
             "reservation mismatch"
         );
         tx.execute("UPDATE versions SET state='testing' WHERE version=?", [id])?;
@@ -317,25 +409,19 @@ impl Core {
         )?;
         tx.commit()?;
 
-        let steps: Steps = from_str(&steps)?;
+        let judgement: Judgement = from_str(&judgement)?;
         let start = Instant::now();
-        let report = engine::compare(adapter, &h.policy, &h.steps, &steps);
+        let report = engine::compare(adapter, &h.policy, &h.judgement, &judgement);
         let elapsed = start.elapsed().as_micros() as u64;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            tx.execute(
-                "UPDATE versions SET state=?,report=? WHERE version=? AND state='testing'",
-                params![report.decision, to_string(&report)?, id]
-            )? == 1,
-            "comparison interrupted"
-        );
         audit(
             &tx,
             "evaluate",
-            json!({"version":id,"decision":report.decision,"reason":report.reason,"elapsed_us":elapsed}),
+            json!({"version":id,"protocol":"blind-ab-v1","decision":report.decision,"reason":report.reason,"elapsed_us":elapsed}),
         )?;
+        finish_trial(&tx, id, report)?;
         let out = if valid_base(&tx, &head(&tx)?, id)? {
             summary(&tx, id)?
         } else {
@@ -362,6 +448,7 @@ impl Core {
             tx.commit()?;
             return Ok(out);
         }
+        verify_win(&tx, id, &h.policy)?;
         tx.execute(
             "UPDATE versions SET state='retired' WHERE version=?",
             [h.version],
@@ -393,16 +480,14 @@ impl Core {
             "UPDATE automation SET state='interrupted' WHERE state='suggesting'",
             [],
         )?;
-        let report = engine::Report {
-            decision: "hold".into(),
-            reason: "interrupted".into(),
-            training: None,
-            holdout: None,
-        };
-        let tests = tx.execute(
-            "UPDATE versions SET state='hold',report=? WHERE state='testing'",
-            [to_string(&report)?],
-        )?;
+        let interrupted = tx
+            .prepare("SELECT version FROM versions WHERE state='testing'")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let tests = interrupted.len();
+        for id in interrupted {
+            finish_trial(&tx, id, engine::Report::hold("interrupted"))?;
+        }
         audit(
             &tx,
             "recover",
@@ -433,15 +518,10 @@ impl Core {
                 == h.revision,
             "re-evaluate under current policy"
         );
-        let steps: Steps = from_str(&tx.query_row::<String, _, _>(
-            "SELECT steps FROM versions WHERE version=?",
-            [id],
-            |r| r.get(0),
-        )?)?;
-        ensure!(
-            steps.iter().all(|s| h.policy.allowed.contains(s)),
-            "revoked steps"
-        );
+        // A rollback can restore the original seed or a previously tested parent only.
+        if id != 1 {
+            verify_win(&tx, id, &h.policy)?;
+        }
         tx.execute(
             "UPDATE versions SET state='retired' WHERE version=?",
             [h.version],

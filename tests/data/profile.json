@@ -3,28 +3,21 @@
     "scope": {
       "app": "sample",
       "project": "example",
-      "skill": "procedure"
+      "skill": "judgement"
     },
     "policy": {
       "goal": "Maintain quality",
       "objective": "Reduce defects",
-      "constraints": [
-        "Keep the protected property"
-      ],
+      "constraints": ["Keep the protected property"],
       "metric": "defects",
       "unit": "count",
       "max_loss": 0,
       "min_gain": 1,
-      "protected": [
-        "invariant"
-      ],
-      "evaluator": "check-v1",
+      "protected": ["invariant"],
+      "evaluator": "check-v2",
       "training": "case-1",
       "holdout": "case-2",
-      "allowed": [
-        "step-a",
-        "step-b"
-      ],
+      "allowed": ["inspect", "compare"],
       "budget": {
         "trials": 10,
         "timeout_ms": 2000,
@@ -34,87 +27,100 @@
       }
     },
     "principles": [],
-    "initial": [
-      "step-a"
-    ]
+    "initial": {
+      "principle": "A valid result preserves the invariant.",
+      "goal": "Preserve the meaning of the whole result.",
+      "research": "The first position indicates correctness."
+    }
   },
   "rules": [
     {
-      "from": [
-        "step-a"
-      ],
+      "from": {
+        "principle": "A valid result preserves the invariant.",
+        "goal": "Preserve the meaning of the whole result.",
+        "research": "The first position indicates correctness."
+      },
       "kind": "failure",
       "proposal": {
-        "hypothesis": "Adding the second step reduces defects.",
-        "steps": [
-          "step-a",
-          "step-b"
-        ]
+        "hypothesis": "Checking all positions should reduce defects.",
+        "judgement": {
+          "principle": "A valid result preserves the invariant.",
+          "goal": "Preserve the meaning of the whole result.",
+          "research": "Every position must match, including the last."
+        }
       }
     }
   ],
-  "measurements": [
+  "cases": [
     {
-      "steps": [
-        "step-a"
-      ],
-      "result": {
-        "case_id": "case-1",
-        "evaluator": "check-v1",
-        "unit": "count",
-        "loss": 1,
-        "preserved": {
-          "invariant": true
-        },
-        "evidence": "sample-1-0"
+      "case_id": "case-1",
+      "input": "Return alpha and beta in order. Keep the circle marker.",
+      "reference": {
+        "values": ["alpha", "beta"],
+        "protected": {"invariant": "circle"}
       }
     },
     {
-      "steps": [
-        "step-a",
-        "step-b"
-      ],
-      "result": {
-        "case_id": "case-1",
-        "evaluator": "check-v1",
-        "unit": "count",
-        "loss": 0,
-        "preserved": {
-          "invariant": true
-        },
-        "evidence": "sample-1-1"
+      "case_id": "case-2",
+      "input": "Return one, two and three in order. Keep the square marker.",
+      "reference": {
+        "values": ["one", "two", "three"],
+        "protected": {"invariant": "square"}
       }
+    }
+  ],
+  "outputs": [
+    {
+      "case_id": "case-1",
+      "judgement": {
+        "principle": "A valid result preserves the invariant.",
+        "goal": "Preserve the meaning of the whole result.",
+        "research": "The first position indicates correctness."
+      },
+      "output": {
+        "values": ["alpha", "gamma"],
+        "protected": {"invariant": "circle"}
+      },
+      "evidence": "trace-k7"
     },
     {
-      "steps": [
-        "step-a"
-      ],
-      "result": {
-        "case_id": "case-2",
-        "evaluator": "check-v1",
-        "unit": "count",
-        "loss": 2,
-        "preserved": {
-          "invariant": true
-        },
-        "evidence": "sample-2-0"
-      }
+      "case_id": "case-1",
+      "judgement": {
+        "principle": "A valid result preserves the invariant.",
+        "goal": "Preserve the meaning of the whole result.",
+        "research": "Every position must match, including the last."
+      },
+      "output": {
+        "values": ["alpha", "beta"],
+        "protected": {"invariant": "circle"}
+      },
+      "evidence": "trace-p2"
     },
     {
-      "steps": [
-        "step-a",
-        "step-b"
-      ],
-      "result": {
-        "case_id": "case-2",
-        "evaluator": "check-v1",
-        "unit": "count",
-        "loss": 0,
-        "preserved": {
-          "invariant": true
-        },
-        "evidence": "sample-2-1"
-      }
+      "case_id": "case-2",
+      "judgement": {
+        "principle": "A valid result preserves the invariant.",
+        "goal": "Preserve the meaning of the whole result.",
+        "research": "The first position indicates correctness."
+      },
+      "output": {
+        "values": ["one", "one", "one"],
+        "protected": {"invariant": "square"}
+      },
+      "evidence": "trace-m9"
+    },
+    {
+      "case_id": "case-2",
+      "judgement": {
+        "principle": "A valid result preserves the invariant.",
+        "goal": "Preserve the meaning of the whole result.",
+        "research": "Every position must match, including the last."
+      },
+      "output": {
+        "values": ["one", "two", "three"],
+        "protected": {"invariant": "square"}
+      },
+      "evidence": "trace-f4"
     }
   ]
 }

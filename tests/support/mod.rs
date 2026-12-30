@@ -1,12 +1,41 @@
-//! Synthetic adapters shared by the integration tests.
+//! Synthetic applications with separate planner, rendering and review roles.
 use anyhow::{Result, bail};
 use growth_core::{
-    Adapter, Budget, Kind, Measurement, Observation, Policy, Proposal, Scope, Setup,
+    Adapter, Artifact, Ballot, BlindPair, Budget, Judge, Judgement, Kind, Observation, Planner,
+    Policy, Proposal, Research, Runner, Scope, Score, Setup,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const STEPS: [&str; 4] = ["baseline", "repair", "overcorrect", "noop"];
-type Scores = (u32, BTreeMap<String, bool>);
+const ORIGINAL: &str = "Overall similarity is usually enough to judge fidelity.";
+pub const LOCAL: &str =
+    "The source gives evidence for local corrections only at the missing sites.";
+pub const BROAD: &str = "A single omission suggests that the entire output needs correction.";
+pub const UNCHANGED: &str = "The evidence is too weak to justify any correction.";
+pub const LATE: &str = "Local corrections can compensate for the effects of a broad change.";
+
+pub fn revised(current: &Judgement, research: &str) -> Judgement {
+    Judgement {
+        research: research.into(),
+        ..current.clone()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Suggestion(&'static str);
+
+#[derive(Debug, Clone, Copy)]
+struct Application {
+    cases: [&'static str; 2],
+    render: fn(bool, &str) -> (String, String),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Reviewer {
+    evaluator: &'static str,
+    unit: &'static str,
+    inspect: fn(&str, &str) -> Option<Score>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Fixture {
@@ -17,11 +46,15 @@ pub struct Fixture {
     constraint: &'static str,
     metric: &'static str,
     protected: &'static [&'static str],
-    evaluator: &'static str,
-    cases: [&'static str; 2],
-    unit: &'static str,
-    hypothesis: &'static str,
-    run: fn(bool, &[String]) -> Scores,
+    planner: Suggestion,
+    runner: Application,
+    judge: Reviewer,
+}
+
+impl Fixture {
+    pub fn adapter(&self) -> Adapter<'_> {
+        Adapter::new(&self.planner, &self.runner, &self.judge)
+    }
 }
 
 pub fn fixture(name: &str, project: &str) -> Result<(Setup, Fixture)> {
@@ -34,11 +67,16 @@ pub fn fixture(name: &str, project: &str) -> Result<(Setup, Fixture)> {
             constraint: "Keep the loose silhouette, fixed fringe and intentional part.",
             metric: "visible-gaps",
             protected: &["silhouette", "fringe", "part"],
-            evaluator: "hair-projection-v1",
-            cases: ["hair-low-v1", "hair-wide-high-v1"],
-            unit: "gaps",
-            hypothesis: "Lifting strands exposes their roots. Cover only the vacated sites.",
-            run: hair,
+            planner: Suggestion("Lifting strands exposes the roots at the vacated sites."),
+            runner: Application {
+                cases: ["hair-low-v1", "hair-wide-high-v1"],
+                render: hair,
+            },
+            judge: Reviewer {
+                evaluator: "hair-projection-v1",
+                unit: "gaps",
+                inspect: inspect_hair,
+            },
         },
         "document" => Fixture {
             skill: "convert",
@@ -48,11 +86,16 @@ pub fn fixture(name: &str, project: &str) -> Result<(Setup, Fixture)> {
             constraint: "Preserve table positions, rows, columns and cell values.",
             metric: "missing-headings",
             protected: &["tables"],
-            evaluator: "document-structure-v1",
-            cases: ["doc-intro-v1", "doc-index-v1"],
-            unit: "headings",
-            hypothesis: "Nested heading styles are lost. Map each heading at its own depth.",
-            run: document,
+            planner: Suggestion("Only headings below the first level lose their style."),
+            runner: Application {
+                cases: ["doc-intro-v1", "doc-index-v1"],
+                render: document,
+            },
+            judge: Reviewer {
+                evaluator: "document-structure-v1",
+                unit: "headings",
+                inspect: inspect_document,
+            },
         },
         _ => bail!("unknown fixture"),
     };
@@ -63,20 +106,24 @@ pub fn fixture(name: &str, project: &str) -> Result<(Setup, Fixture)> {
             skill: app.skill.into(),
         },
         principles: vec![app.principle.into()],
-        initial: vec![STEPS[0].into()],
+        initial: Judgement {
+            principle: app.principle.into(),
+            goal: app.goal.into(),
+            research: ORIGINAL.into(),
+        },
         policy: Policy {
             goal: app.goal.into(),
             objective: app.objective.into(),
             constraints: vec![app.constraint.into()],
             metric: app.metric.into(),
-            unit: app.unit.into(),
+            unit: app.judge.unit.into(),
             max_loss: 0,
             min_gain: 1,
             protected: app.protected.iter().copied().map(String::from).collect(),
-            evaluator: app.evaluator.into(),
-            training: app.cases[0].into(),
-            holdout: app.cases[1].into(),
-            allowed: STEPS.into_iter().map(String::from).collect(),
+            evaluator: app.judge.evaluator.into(),
+            training: app.runner.cases[0].into(),
+            holdout: app.runner.cases[1].into(),
+            allowed: vec!["preview".into()],
             budget: Budget {
                 trials: 12,
                 timeout_ms: 2000,
@@ -89,47 +136,56 @@ pub fn fixture(name: &str, project: &str) -> Result<(Setup, Fixture)> {
     Ok((setup, app))
 }
 
-impl Adapter for Fixture {
-    fn evaluator(&self) -> &str {
-        self.evaluator
-    }
-
-    fn suggest(
+impl Planner for Suggestion {
+    fn plan(
         &self,
-        current: &[String],
+        _context: &Research,
+        current: &Judgement,
         event: &Observation,
         _recent: &[Observation],
     ) -> Option<Proposal> {
         if !matches!(
             event.kind,
             Kind::Failure | Kind::Feedback | Kind::Counterexample
-        ) || current.iter().any(|op| op == "repair")
+        ) || current.research == LOCAL
         {
             return None;
         }
         Some(Proposal {
-            hypothesis: self.hypothesis.into(),
-            steps: vec!["baseline".into(), "repair".into()],
+            hypothesis: self.0.into(),
+            judgement: revised(current, LOCAL),
         })
     }
+}
 
-    fn measure(&self, case_id: &str, steps: &[String]) -> Option<Measurement> {
+impl Runner for Application {
+    fn run(&self, case_id: &str, judgement: &Judgement) -> Option<Artifact> {
         let holdout = self.cases.iter().position(|&id| id == case_id)? == 1;
-        let (first, changes) = steps.split_first()?;
-        if first != STEPS[0] || changes.iter().any(|s| !STEPS[1..].contains(&s.as_str())) {
-            return None;
-        }
-        let (loss, preserved) = (self.run)(holdout, changes);
-        // The four v1 operations have distinct initials. This replay key fits
-        // even a 64-step trial and contains no private project artefacts.
-        let replay: String = steps.iter().filter_map(|op| op.chars().next()).collect();
-        Some(Measurement {
-            case_id: case_id.into(),
+        // Model a finite set of responses to the notes. Only the host knows
+        // the replay key. The reviewer sees the source and the rendered data.
+        let index = [ORIGINAL, LOCAL, BROAD, UNCHANGED, LATE]
+            .iter()
+            .position(|&note| note == judgement.research)?;
+        let (input, output) = (self.render)(holdout, &judgement.research);
+        Some(Artifact {
+            input,
+            output,
+            evidence: format!("run-{case_id}-{index}"),
+        })
+    }
+}
+
+impl Judge for Reviewer {
+    fn evaluator(&self) -> &str {
+        self.evaluator
+    }
+
+    fn judge(&self, pair: &BlindPair) -> Option<Ballot> {
+        Some(Ballot {
             evaluator: self.evaluator.into(),
             unit: self.unit.into(),
-            loss,
-            preserved,
-            evidence: format!("{}-{case_id}-{replay}", self.evaluator),
+            a: (self.inspect)(&pair.input, &pair.a)?,
+            b: (self.inspect)(&pair.input, &pair.b)?,
         })
     }
 }
@@ -157,7 +213,22 @@ fn visible_gaps(scalp: &BTreeSet<Point>, strands: &BTreeSet<Point>, part: Point)
     gaps
 }
 
-fn hair(holdout: bool, changes: &[String]) -> Scores {
+#[derive(Serialize, Deserialize)]
+struct Head {
+    scalp: BTreeSet<Point>,
+    original: BTreeSet<Point>,
+    part: Point,
+    fringe: Point,
+    tie: Point,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Hair {
+    loose: BTreeSet<Point>,
+    tied: BTreeSet<Point>,
+}
+
+fn hair(holdout: bool, note: &str) -> (String, String) {
     // Depth from the centreline outwards, mirrored on the left. The second
     // character has a wider, flatter back of the head and a higher side tie.
     let (depth, height, tie) = if holdout {
@@ -184,20 +255,39 @@ fn hair(holdout: bool, changes: &[String]) -> Scores {
         }
     }
     tied.insert(tie);
-    for op in changes {
-        match op.as_str() {
-            "repair" => tied.extend(&lifted),
-            "overcorrect" => {
-                // Blanket coverage also widens the resting hair and fills the part.
-                for &(x, y, z) in &original {
-                    loose.extend([(x - 1, y, z), (x + 1, y, z)]);
-                }
-                tied.extend(&loose);
-                tied.extend(&scalp);
-            }
-            _ => {}
+    if matches!(note, BROAD | LATE) {
+        // Blanket coverage also widens the resting hair and fills the part.
+        for &(x, y, z) in &original {
+            loose.extend([(x - 1, y, z), (x + 1, y, z)]);
         }
+        tied.extend(&loose);
+        tied.extend(&scalp);
     }
+    if matches!(note, LOCAL | LATE) {
+        tied.extend(lifted);
+    }
+    let input = Head {
+        scalp,
+        original,
+        part,
+        fringe,
+        tie,
+    };
+    (
+        serde_json::to_string(&input).unwrap(),
+        serde_json::to_string(&Hair { loose, tied }).unwrap(),
+    )
+}
+
+fn inspect_hair(input: &str, output: &str) -> Option<Score> {
+    let Head {
+        scalp,
+        original,
+        part,
+        fringe,
+        ..
+    } = serde_json::from_str(input).ok()?;
+    let Hair { loose, tied } = serde_json::from_str(output).ok()?;
     let outline = |points: &BTreeSet<Point>| {
         points
             .iter()
@@ -212,10 +302,20 @@ fn hair(holdout: bool, changes: &[String]) -> Scores {
         ),
         ("part".into(), !tied.contains(&part)),
     ]);
-    (visible_gaps(&scalp, &tied, part), preserved)
+    Some(Score {
+        loss: visible_gaps(&scalp, &tied, part),
+        preserved,
+    })
 }
 
-fn document(holdout: bool, changes: &[String]) -> Scores {
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+enum Block {
+    Heading(usize, String),
+    Paragraph(String),
+    Row(Vec<String>),
+}
+
+fn document(holdout: bool, note: &str) -> (String, String) {
     // A tiny structured source format with one block per line. Row boundaries
     // and cell order are significant, even when two cells have the same text.
     let source = if holdout {
@@ -223,44 +323,54 @@ fn document(holdout: bool, changes: &[String]) -> Scores {
     } else {
         "# Guide\nIntro\n## Supplies\n|Item|Count|\n|Paper|4|"
     };
-    #[derive(Clone, PartialEq)]
-    enum Block<'a> {
-        Heading(usize, &'a str),
-        Paragraph(&'a str),
-        Row(Vec<&'a str>),
-    }
     use Block::*;
     let input: Vec<_> = source
         .lines()
         .map(|line| {
             if line.starts_with('#') {
                 let text = line.trim_start_matches('#');
-                Heading(line.len() - text.len(), text.trim_start())
+                Heading(line.len() - text.len(), text.trim_start().into())
             } else if line.starts_with('|') {
-                Row(line.trim_matches('|').split('|').collect())
+                Row(line
+                    .trim_matches('|')
+                    .split('|')
+                    .map(String::from)
+                    .collect())
             } else {
-                Paragraph(line)
+                Paragraph(line.into())
             }
         })
         .collect();
     let mut output = input.clone();
     for block in &mut output {
         if let Heading(2.., text) = block {
-            *block = Paragraph(text);
+            *block = Paragraph(text.clone());
         }
     }
-    for op in changes {
-        if op == "noop" {
-            continue;
-        }
-        for (src, dst) in input.iter().zip(&mut output) {
-            match src {
-                Heading(..) => *dst = src.clone(),
-                Row(cells) if op == "overcorrect" => *dst = Paragraph(cells[0]),
-                _ => {}
+    if matches!(note, BROAD | LATE) {
+        for block in &mut output {
+            if let Row(cells) = block {
+                *block = Paragraph(cells[0].clone());
             }
         }
     }
+    if matches!(note, LOCAL | BROAD | LATE) {
+        for (src, dst) in input.iter().zip(&mut output) {
+            if let Heading(..) = src {
+                *dst = src.clone();
+            }
+        }
+    }
+    (
+        serde_json::to_string(&input).unwrap(),
+        serde_json::to_string(&output).unwrap(),
+    )
+}
+
+fn inspect_document(input: &str, output: &str) -> Option<Score> {
+    use Block::*;
+    let input: Vec<Block> = serde_json::from_str(input).ok()?;
+    let output: Vec<Block> = serde_json::from_str(output).ok()?;
     let mut missing = 0;
     let mut tables = true;
     for (index, src) in input.iter().enumerate() {
@@ -271,5 +381,8 @@ fn document(holdout: bool, changes: &[String]) -> Scores {
             _ => {}
         }
     }
-    (missing, BTreeMap::from([("tables".into(), tables)]))
+    Some(Score {
+        loss: missing,
+        preserved: BTreeMap::from([("tables".into(), tables)]),
+    })
 }

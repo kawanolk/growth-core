@@ -112,12 +112,17 @@ fn cli_matches_mcp_tool_and_schema() {
     assert_eq!(init["scope"]["project"], "example");
     let schema: Value = serde_json::from_str(&success(&["schema"], "")).unwrap();
     assert_eq!(schema["type"], "object");
-    let record = json!({"api":1,"request":{"op":"record","observation":{
+    assert_eq!(schema["properties"]["api"]["const"], 2);
+    let host: Value = serde_json::from_str(&success(&["profile-schema"], "")).unwrap();
+    let properties = host["properties"].as_object().unwrap();
+    assert!(properties.contains_key("cases") && properties.contains_key("outputs"));
+    assert!(!properties.contains_key("measurements"));
+    let record = json!({"api":2,"request":{"op":"record","observation":{
         "event":"example-1","task":"example-task","version":1,
         "kind":"failure","note":"架空の例\n二行目"
     }}});
     success(&["call", db, PROFILE], &record.to_string());
-    let input = json!({"api":1,"request":{"op":"resolve","query":"架空の例"}});
+    let input = json!({"api":2,"request":{"op":"resolve","query":"架空の例"}});
     let cli = success(&["call", db, PROFILE], &input.to_string());
     assert_eq!(cli.lines().count(), 1);
     let result: Value = serde_json::from_str(&cli).unwrap();
@@ -141,6 +146,7 @@ fn cli_matches_mcp_tool_and_schema() {
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "growth_core");
+    assert!(tools[0]["description"].as_str().unwrap().contains("api 2"));
     assert_eq!(tools[0]["inputSchema"], schema);
     assert_eq!(replies[3]["id"], 3);
     let tool = &replies[3]["result"];
@@ -155,7 +161,7 @@ fn cli_rejects_bad_input_and_wrong_scope_without_exposing_paths() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("private.db");
     let db = path.to_str().unwrap();
-    let resolve = r#"{"api":1,"request":{"op":"resolve"}}"#;
+    let resolve = r#"{"api":2,"request":{"op":"resolve"}}"#;
     success(&["init", db, PROFILE], "");
     let mut profile: Value = serde_json::from_slice(&fs::read(PROFILE).unwrap()).unwrap();
     profile["setup"]["scope"]["project"] = json!("private-other");
@@ -168,13 +174,50 @@ fn cli_rejects_bad_input_and_wrong_scope_without_exposing_paths() {
     failure(&["call", db, other], resolve);
     failure(&["mcp", db, other], "");
     let args = ["call", db, PROFILE];
+    failure(&args, r#"{"api":1,"request":{"op":"resolve"}}"#);
     failure(&args, &format!("{resolve}\n{resolve}"));
     failure(
         &args,
-        r#"{"api":1,"request":{"op":"resolve","project":"private"}}"#,
+        r#"{"api":2,"request":{"op":"resolve","project":"private"}}"#,
     );
     failure(&args, &" ".repeat(1024 * 1024 + 1));
     success(&args, resolve);
+}
+
+#[test]
+fn mcp_rejects_old_api_and_caller_supplied_judging_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fixed.db");
+    let db = path.to_str().unwrap();
+    success(&["init", db, PROFILE], "");
+    let input = json!({"api":2,"request":{"op":"resolve"}});
+    let mut forged = call(5, input.clone());
+    forged["params"]["measurements"] = json!([{"loss":0}]);
+    let replies = mcp(
+        db,
+        &lines(&[
+            open_session("2025-11-25"),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            call(2, json!({"api":1,"request":{"op":"resolve"}})),
+            call(
+                3,
+                json!({"api":2,"request":{"op":"resolve","ballot":{"a":{"loss":0}}}}),
+            ),
+            call(
+                4,
+                json!({"api":2,"request":{"op":"resolve"},"judge":"private"}),
+            ),
+            forged,
+            call(6, input),
+        ]),
+    );
+    assert_eq!(replies.len(), 6);
+    for reply in &replies[1..4] {
+        assert_eq!(reply["result"]["isError"], true);
+    }
+    assert_eq!(replies[4]["error"]["code"], -32602);
+    assert_eq!(replies[5]["result"]["structuredContent"]["api"], 2);
+    assert!(!format!("{replies:?}").contains("private"));
 }
 
 #[test]
@@ -194,7 +237,7 @@ fn mcp_recovers_from_bad_frames_and_separates_tool_errors() {
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"private"}}),
         call(
             4,
-            json!({"api":1,"request":{"op":"resolve","scope":"private"}}),
+            json!({"api":2,"request":{"op":"resolve","scope":"private"}}),
         ),
         call(5, json!({"api":99,"request":{"op":"resolve"}})),
         json!({"jsonrpc":"2.0","id":6,"method":"unknown"}),
@@ -226,7 +269,7 @@ fn mcp_improvement_survives_restart_and_only_host_can_restore() {
     let version = || {
         let output = success(
             &["call", db, PROFILE],
-            r#"{"api":1,"request":{"op":"resolve"}}"#,
+            r#"{"api":2,"request":{"op":"resolve"}}"#,
         );
         serde_json::from_str::<Value>(&output).unwrap()["version"].clone()
     };
@@ -238,17 +281,23 @@ fn mcp_improvement_survives_restart_and_only_host_can_restore() {
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             call(
                 2,
-                json!({"api":1,"request":{"op":"process","observation":{
+                json!({"api":2,"request":{"op":"process","observation":{
                     "event":"a","task":"t","version":1,"kind":"failure",
                     "note":"Result needs improvement","evidence":"trace"}}}),
             ),
             call(
                 3,
-                json!({"api":1,"request":{"op":"rollback","generation":2,"reason":"x"}}),
+                json!({"api":2,"request":{"op":"rollback","generation":2,"reason":"x"}}),
             ),
         ]),
     );
-    assert_eq!(replies[1]["result"]["structuredContent"]["state"], "active");
+    let adopted = &replies[1]["result"]["structuredContent"];
+    assert_eq!(adopted["state"], "active");
+    assert_eq!(adopted["training"], json!({"gain":1}));
+    assert!(adopted["judgement"].is_object());
+    for private in ["case-2", "square", "trace-", "alpha", "candidate_is_a"] {
+        assert!(!format!("{replies:?}").contains(private));
+    }
     assert_eq!(replies[2]["result"]["isError"], true);
     assert_eq!(version(), 2);
     success(&["restore", db, PROFILE, "2", "review"], "");

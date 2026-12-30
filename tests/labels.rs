@@ -3,83 +3,105 @@ use anyhow::Result;
 use growth_core::*;
 use serde_json::json;
 
-struct Labels;
+const SPELLING: &str = "Capitalization is part of a name.";
+const FOLD: &str = "Only the sequence of letters matters, regardless of case.";
+const RAW: &str = "All characters in a label may have meaning.";
+const SPACING: &str = "Whitespace at the edges is incidental.";
+const SEPARATORS: &str = "Outer whitespace is incidental and underscores separate words.";
 
-fn transform(source: &str, steps: &[String]) -> Option<String> {
-    let mut s = source.to_owned();
-    for step in steps {
-        s = match step.as_str() {
-            "copy" => s,
-            "lower" => s.to_lowercase(),
-            "trim" => s.trim().to_owned(),
-            "join" => s.replace('_', " "),
-            _ => return None,
-        }
-    }
-    Some(s)
-}
-
-// The independent check receives only the original case and the produced string.
-fn inspect(source: &str, output: &str) -> (u32, bool) {
-    let loss = u32::from(output.trim() != output) + u32::from(output.contains('_'));
-    let letters = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-    };
-    (loss, letters(source) == letters(output))
-}
-
-impl Adapter for Labels {
-    fn evaluator(&self) -> &str {
-        "labels-v1"
-    }
-    fn suggest(&self, _: &[String], _: &Observation, _: &[Observation]) -> Option<Proposal> {
-        None
-    }
+struct LabelPlanner;
+impl Planner for LabelPlanner {
     fn plan(
         &self,
         ctx: &Research,
-        current: &[String],
+        current: &Judgement,
         event: &Observation,
         _: &[Observation],
     ) -> Option<Proposal> {
         if event.kind != Kind::Failure {
             return None;
         }
-        for op in &ctx.allowed {
-            if current.contains(op) {
-                continue;
+        let next = match current.research.as_str() {
+            RAW => SPACING,
+            SPACING => SEPARATORS,
+            _ => return None,
+        };
+        let alternatives = [
+            Judgement {
+                principle: FOLD.into(),
+                ..current.clone()
+            },
+            Judgement {
+                research: next.into(),
+                ..current.clone()
+            },
+        ];
+        let judgement = alternatives
+            .into_iter()
+            .find(|j| !ctx.rejected.contains(j))?;
+        Some(Proposal {
+            hypothesis: if judgement.principle != current.principle {
+                "Case variation may be a formatting defect."
+            } else {
+                next
             }
-            let mut steps = current.to_owned();
-            steps.push(op.clone());
-            if !ctx.rejected.contains(&steps) {
-                return Some(Proposal {
-                    hypothesis: format!(
-                        "Try {op} to reduce {} while preserving {:?}",
-                        ctx.metric, ctx.protected
-                    ),
-                    steps,
-                });
-            }
-        }
-        None
+            .into(),
+            judgement,
+        })
     }
-    fn measure(&self, case_id: &str, steps: &[String]) -> Option<Measurement> {
+}
+
+struct LabelRenderer;
+impl Runner for LabelRenderer {
+    fn run(&self, case_id: &str, judgement: &Judgement) -> Option<Artifact> {
         let input = match case_id {
             "a" => " Alpha_Beta ",
             "b" => " New_Town",
             _ => return None,
         };
-        let output = transform(input, steps)?;
-        let (loss, ok) = inspect(input, &output);
-        Some(Measurement {
-            case_id: case_id.into(),
+        let (style, mut output) = match judgement.research.as_str() {
+            RAW => (0, input.to_owned()),
+            SPACING => (1, input.trim().to_owned()),
+            SEPARATORS => (2, input.trim().replace('_', " ")),
+            _ => return None,
+        };
+        let fold = judgement.principle == FOLD;
+        if fold {
+            output = output.to_lowercase();
+        }
+        Some(Artifact {
+            input: input.into(),
+            output,
+            evidence: format!("labels-v1-{case_id}-{style}-{fold}"),
+        })
+    }
+}
+
+struct LabelJudge;
+impl LabelJudge {
+    fn inspect(source: &str, output: &str) -> Score {
+        let loss = u32::from(output.trim() != output) + u32::from(output.contains('_'));
+        let letters = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        };
+        let preserved = [("letters".into(), letters(source) == letters(output))].into();
+        Score { loss, preserved }
+    }
+}
+
+impl Judge for LabelJudge {
+    fn evaluator(&self) -> &str {
+        "labels-v1"
+    }
+
+    fn judge(&self, pair: &BlindPair) -> Option<Ballot> {
+        Some(Ballot {
             evaluator: self.evaluator().into(),
             unit: "count".into(),
-            loss,
-            preserved: [("letters".into(), ok)].into(),
-            evidence: format!("labels-v1-{case_id}-{}", steps.join("-")),
+            a: Self::inspect(&pair.input, &pair.a),
+            b: Self::inspect(&pair.input, &pair.b),
         })
     }
 }
@@ -93,7 +115,11 @@ fn learn_across_multiple_sessions() -> Result<()> {
             skill: "normalize".into(),
         },
         principles: vec!["Preserve names".into()],
-        initial: vec!["copy".into()],
+        initial: Judgement {
+            principle: SPELLING.into(),
+            goal: "Readable names with original spelling".into(),
+            research: RAW.into(),
+        },
         policy: Policy {
             goal: "Readable labels".into(),
             objective: "Reduce formatting defects".into(),
@@ -119,29 +145,34 @@ fn learn_across_multiple_sessions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("labels.db");
     Core::create(&path, &setup)?;
+    let adapter = Adapter::new(&LabelPlanner, &LabelRenderer, &LabelJudge);
     for i in 1..=5 {
         let mut core = Core::open(&path, &setup.scope)?;
         let active = core.run(
-            &Labels,
+            &adapter,
             Input {
-                api: 1,
+                api: API_VERSION,
                 request: Request::Resolve {
                     query: None,
                     limit: Some(1),
                 },
             },
         )?;
-        let steps: Steps = serde_json::from_value(active["steps"].clone())?;
-        let result = Labels.measure("a", &steps).unwrap();
-        if result.loss == 0 {
-            assert_eq!(steps, ["copy", "trim", "join"]);
+        let judgement: Judgement = serde_json::from_value(active["judgement"].clone())?;
+        let result = adapter.runner.run("a", &judgement).unwrap();
+        let score = LabelJudge::inspect(&result.input, &result.output);
+        if score.loss == 0 {
+            assert_eq!(judgement.principle, SPELLING);
+            assert_eq!(judgement.research, SEPARATORS);
+            assert_eq!(result.output, "Alpha Beta");
+            assert_eq!(active["version"], 5);
             assert_eq!(i, 5);
             return Ok(());
         }
-        let req = json!({"api":1,"request":{"op":"process","observation":{
+        let req = json!({"api":API_VERSION,"request":{"op":"process","observation":{
             "event":format!("issue-{i}"),"task":format!("task-{i}"),"version":active["version"],"kind":"failure",
-            "note":"formatting defects","value":result.loss,"unit":result.unit,"evidence":result.evidence}}});
-        let decision = core.run(&Labels, serde_json::from_value(req)?)?;
+            "note":"formatting defects","value":score.loss,"unit":setup.policy.unit,"evidence":result.evidence}}});
+        let decision = core.run(&adapter, serde_json::from_value(req)?)?;
         // Lowercasing violates the spelling constraint at each new baseline.
         // The next session must skip that rejected edit and try another.
         if i % 2 == 1 {
@@ -149,6 +180,8 @@ fn learn_across_multiple_sessions() -> Result<()> {
             assert_eq!(decision["reason"], "protection_failed");
         } else {
             assert_eq!(decision["state"], "active");
+            assert_eq!(decision["training"]["gain"], 1);
+            assert_eq!(core.report(i + 1)?.unwrap().holdout.unwrap().gain, 1);
         }
     }
     anyhow::bail!("budget exhausted")
