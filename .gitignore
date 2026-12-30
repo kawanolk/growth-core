@@ -9,7 +9,6 @@
 !/src/
 !/tests/
 !/docs/
-!/scripts/
 *.db*
 *.sqlite*
 *.log

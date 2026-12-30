@@ -2,7 +2,7 @@
 
 Growth Core は、AI が作業中に得た経験を次の依頼に生かすための Rust ライブラリです。改善案と現行手順を同じ条件で比べ、別の確認事例でも品質を維持できた手順を採用します。採用理由や失敗例は SQLite に残り、別のセッションから参照できます。
 
-**v0.2.0**　·　JSON API 1　·　DB 2　·　Rust / CLI / MCP stdio　·　[Apache-2.0](LICENSE)
+**v0.2.1**　·　JSON API 1　·　DB 2　·　Rust / CLI / MCP stdio　·　[Apache-2.0](LICENSE)
 
 ## 何が変わり、何を守るか
 

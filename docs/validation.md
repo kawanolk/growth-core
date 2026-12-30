@@ -6,7 +6,7 @@
 
 ビルド環境は [README](../README.md) を参照。依存を取得済みの作業ツリーで以下を実行した。
 
-```powershell
+```sh
 cargo fmt --check
 cargo test --offline --locked --all-targets -j 2
 cargo clippy --offline --locked --all-targets -j 2 -- -D warnings
