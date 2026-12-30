@@ -1,0 +1,120 @@
+{
+  "setup": {
+    "scope": {
+      "app": "sample",
+      "project": "example",
+      "skill": "procedure"
+    },
+    "policy": {
+      "goal": "Maintain quality",
+      "objective": "Reduce defects",
+      "constraints": [
+        "Keep the protected property"
+      ],
+      "metric": "defects",
+      "unit": "count",
+      "max_loss": 0,
+      "min_gain": 1,
+      "protected": [
+        "invariant"
+      ],
+      "evaluator": "check-v1",
+      "training": "case-1",
+      "holdout": "case-2",
+      "allowed": [
+        "step-a",
+        "step-b"
+      ],
+      "budget": {
+        "trials": 10,
+        "timeout_ms": 2000,
+        "memory_kib": 32768,
+        "tokens": 0,
+        "micro_usd": 0
+      }
+    },
+    "principles": [],
+    "initial": [
+      "step-a"
+    ]
+  },
+  "rules": [
+    {
+      "from": [
+        "step-a"
+      ],
+      "kind": "failure",
+      "proposal": {
+        "hypothesis": "Adding the second step reduces defects.",
+        "steps": [
+          "step-a",
+          "step-b"
+        ]
+      }
+    }
+  ],
+  "measurements": [
+    {
+      "steps": [
+        "step-a"
+      ],
+      "result": {
+        "case_id": "case-1",
+        "evaluator": "check-v1",
+        "unit": "count",
+        "loss": 1,
+        "preserved": {
+          "invariant": true
+        },
+        "evidence": "sample-1-0"
+      }
+    },
+    {
+      "steps": [
+        "step-a",
+        "step-b"
+      ],
+      "result": {
+        "case_id": "case-1",
+        "evaluator": "check-v1",
+        "unit": "count",
+        "loss": 0,
+        "preserved": {
+          "invariant": true
+        },
+        "evidence": "sample-1-1"
+      }
+    },
+    {
+      "steps": [
+        "step-a"
+      ],
+      "result": {
+        "case_id": "case-2",
+        "evaluator": "check-v1",
+        "unit": "count",
+        "loss": 2,
+        "preserved": {
+          "invariant": true
+        },
+        "evidence": "sample-2-0"
+      }
+    },
+    {
+      "steps": [
+        "step-a",
+        "step-b"
+      ],
+      "result": {
+        "case_id": "case-2",
+        "evaluator": "check-v1",
+        "unit": "count",
+        "loss": 0,
+        "preserved": {
+          "invariant": true
+        },
+        "evidence": "sample-2-1"
+      }
+    }
+  ]
+}

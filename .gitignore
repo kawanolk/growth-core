@@ -1,0 +1,19 @@
+# Track only explicitly selected development files
+/*
+!/.gitignore
+!/Cargo.toml
+!/Cargo.lock
+!/README.md
+!/AGENTS.md
+!/src/
+!/tests/
+!/docs/
+!/scripts/
+*.db*
+*.sqlite*
+*.log
+.env*
+*.pem
+*.key
+*.jsonl
+*.bak
